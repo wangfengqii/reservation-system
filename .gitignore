@@ -1,0 +1,7 @@
+server
+client
+*.o
+*.out
+.vscode/
+my.cnf
+//让git忽略可执行文件server,client,vscode配置和本地my.cnf,不上传这些
