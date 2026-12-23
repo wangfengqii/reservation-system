@@ -145,7 +145,8 @@ public:
     {
         mysql_close(&mysql_con);
     }
-    bool Connect_MysqlServer();                                                         // 连接数据库                                                  // 调 mysql_init + mysql_real_connect 连数据库
+    bool Connect_MysqlServer();                                                         // 连接数据库
+    string Escape(const string &s);                                                     // 字符串转义，防 SQL 注入（连接成功后调用）
     bool Db_User_Register(const string &tel, const string &name, const string &passwd); // 往 user_info 表插入一条用户记录
     bool Db_User_Login(const string &tel, string &name, const string &passwd);          // 按手机号和密码查询 user_info，验证登录
     bool Db_Show_Ticket(Json::Value &res);                                              // 查询 ticket_table，把票务信息装进 JSON 返回

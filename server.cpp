@@ -1,4 +1,22 @@
 #include "server.h"
+#include <ctype.h>
+
+// 判断字符串是不是纯数字：拼进 SQL 的 id 字段先校验，杜绝注入
+static bool Is_Number(const string &s)
+{
+    if (s.empty() || s.size() > 10)
+    {
+        return false;
+    }
+    for (size_t i = 0; i < s.size(); i++)
+    {
+        if (!isdigit((unsigned char)s[i]))
+        {
+            return false;
+        }
+    }
+    return true;
+}
 // 读取my.cnf配置文件
 bool SerConf::ReadConf(const string filename) // 正真解析文件，给成员变量赋值
 {
@@ -378,11 +396,19 @@ bool MysqlClient::Connect_MysqlServer()
 
     return true;
 }
+// 字符串转义：把 ' \ 等字符转成 MySQL 认得的 \' \\，防止拼进 SQL 后改变语句含义
+string MysqlClient::Escape(const string &s)
+{
+    string out(s.size() * 2 + 1, '\0');
+    unsigned long n = mysql_real_escape_string(&mysql_con, &out[0], s.c_str(), (unsigned long)s.size());
+    out.resize(n);
+    return out;
+}
 // 注册：往 user_info 插一条记录
 bool MysqlClient::Db_User_Register(const string &tel, const string &name, const string &passwd)
 {
     // user_info 字段顺序：id, tel, name, passwd, status, reg_date
-    string sql = string("insert into user_info values(0,'") + tel + string("','") + name + string("','") + passwd + string("',1,curdate())");
+    string sql = string("insert into user_info values(0,'") + Escape(tel) + string("','") + Escape(name) + string("','") + Escape(passwd) + string("',1,curdate())");
 
     if (mysql_query(&mysql_con, sql.c_str()) != 0)
     {
@@ -392,34 +418,70 @@ bool MysqlClient::Db_User_Register(const string &tel, const string &name, const 
     return true;
 }
 // 登录：按手机号和密码查用户名
+// 注入：用户输入的东西，被拼进了 SQL 字符串里，MySQL 分不清哪部分是“你写的命令”、哪部分是“用户填的数据”。
 bool MysqlClient::Db_User_Login(const string &tel, string &name, const string &passwd)
 {
-    string sql = string("select name from user_info where tel=") + tel + string(" and passwd=") + passwd;
-
-    if (mysql_query(&mysql_con, sql.c_str()) != 0)
     {
-        return false;
+        // 1. SQL 用 ? 占位，不拼用户输入
+        const char *sql = "select name from user_info where tel=? and passwd=?";
+
+        // 2. 初始化预处理语句
+        MYSQL_STMT *stmt = mysql_stmt_init(&mysql_con);
+        if (!stmt)
+            return false;
+
+        // 3. 让 MySQL 先解析 SQL 结构，? 是占位符
+        // 此时参数还没进来，MySQL 只看到 ?，它把 SQL 结构解析好、记住。后面参数进来，MySQL 只当它是值，不重新解析结构。
+        if (mysql_stmt_prepare(stmt, sql, strlen(sql)) != 0)
+        {
+            mysql_stmt_close(stmt);
+            return false;
+        }
+
+        // 4. 绑定两个参数：tel 填第一个 ?，passwd 填第二个 ?
+        MYSQL_BIND param[2];
+        memset(param, 0, sizeof(param));
+
+        param[0].buffer_type = MYSQL_TYPE_STRING;
+        param[0].buffer = (void *)tel.c_str();
+        param[0].buffer_length = tel.size();
+
+        param[1].buffer_type = MYSQL_TYPE_STRING;
+        param[1].buffer = (void *)passwd.c_str();
+        param[1].buffer_length = passwd.size();
+
+        mysql_stmt_bind_param(stmt, param); // 参数作为值填进去，不重新解析
+
+        // 5. 执行
+        if (mysql_stmt_execute(stmt) != 0)
+        {
+            mysql_stmt_close(stmt);
+            return false;
+        }
+
+        // 6. 绑定结果列
+        MYSQL_BIND result[1];
+        memset(result, 0, sizeof(result));
+        char nameBuf[256] = {0};
+        unsigned long nameLen = 0;
+
+        result[0].buffer_type = MYSQL_TYPE_STRING;
+        result[0].buffer = nameBuf;
+        result[0].buffer_length = sizeof(nameBuf);
+        result[0].length = &nameLen;
+
+        mysql_stmt_bind_result(stmt, result);
+
+        // 7. 取一行
+        int fetch = mysql_stmt_fetch(stmt);
+        mysql_stmt_close(stmt);
+
+        if (fetch != 0)
+            return false;
+
+        name.assign(nameBuf, nameLen);
+        return true;
     }
-
-    MYSQL_RES *r = mysql_store_result(&mysql_con);
-    if (r == NULL)
-    {
-        return false;
-    }
-
-    int num = mysql_num_rows(r); // 查询结果有几条记录
-
-    if (num != 1)
-    {
-        mysql_free_result(r); // 这里补上释放结果集，防止内存泄漏
-        return false;
-    }
-
-    MYSQL_ROW row = mysql_fetch_row(r);
-    name = row[0];        // 取出数据库里的用户名
-    mysql_free_result(r); // 释放结果集
-
-    return true;
 }
 
 // 7.MysqlClient 查票、预定 + 事务
@@ -465,71 +527,50 @@ bool MysqlClient::Db_Show_Ticket(Json::Value &res)
     mysql_free_result(r);
     return true;
 }
-// 预定：检查票数 -> 开启事务 -> 票数+1 -> 写预约记录 -> 提交事务
+// 预定
 bool MysqlClient::Db_Yd_Ticket(const string &tel, const string &tk_id)
 {
-    // 1. 查询总票数和已预定数
-    string sql_max_count = string("select tk_max,count from ticket_table where tk_id=") + tk_id;
-    if (mysql_query(&mysql_con, sql_max_count.c_str()) != 0)
+    if (!Is_Number(tk_id)) // tk_id 要拼进 SQL，先保证是纯数字
     {
         return false;
     }
-
-    MYSQL_RES *r = mysql_store_result(&mysql_con);
-    if (r == NULL)
+    // 1.开启事务
+    if (mysql_query(&mysql_con, "begin") != 0)
     {
         return false;
     }
-
-    int num = mysql_num_rows(r);
-    if (num == 0)
-    {
-        mysql_free_result(r);
-        return false;
-    }
-
-    MYSQL_ROW row = mysql_fetch_row(r);
-    int max = atoi(row[0]);
-    int count = atoi(row[1]);
-    mysql_free_result(r);
-
-    // 2. 如果票已卖完，返回失败
-    if (count >= max)
-    {
-        return false;
-    }
-
-    count++;
-
-    // 3. 开启事务
-    Mysql_Begin();
-
-    // 4. 更新票数
-    string sql_setcount = string("update ticket_table set count=") + to_string(count) + string(" where tk_id=") + tk_id;
-
+    // 2.判断和更新合成一句：只要还有余票的行才会被+1
+    string sql_setcount = "update ticket_table set count=count+1 where tk_id=" + tk_id + " and count<tk_max";
     if (mysql_query(&mysql_con, sql_setcount.c_str()) != 0)
     {
         Mysql_RollBack();
         return false;
     }
-
-    // 5. 写预约记录
-    string sql_yd = string("insert into yd_table values(0,'") + tel + string("',") + tk_id + string(",now(),1)");
-
+    // 3. 受影响行数 != 1 说明没抢到（售罄或票号不存在），回滚
+    if (mysql_affected_rows(&mysql_con) != 1)
+    {
+        Mysql_RollBack();
+        return false;
+    }
+    // 4. 写预约记录
+    string sql_yd = string("insert into yd_table values(0,'") + Escape(tel) + string("',") + tk_id + string(",now(),1)");
     if (mysql_query(&mysql_con, sql_yd.c_str()) != 0)
     {
         Mysql_RollBack();
         return false;
     }
-
-    // 6. 提交事务
-    Mysql_Commit();
+    // 5. 提交事务
+    if (mysql_query(&mysql_con, "commit") != 0)
+    {
+        Mysql_RollBack();
+        return false;
+    }
     return true;
 }
 // 查询我的预约：按手机号查 yd_table
 bool MysqlClient::Db_My_Orders(const string &tel, Json::Value &res)
 {
-    string sql = string("select yd_id, tk_id, ctime, status from yd_table where tel='") + tel + string("'");
+    string sql = string("select yd_id, tk_id, ctime, status from yd_table where tel='") + Escape(tel) + string("'");
 
     if (mysql_query(&mysql_con, sql.c_str()) != 0)
     {
@@ -568,61 +609,69 @@ bool MysqlClient::Db_My_Orders(const string &tel, Json::Value &res)
     mysql_free_result(r);
     return true;
 }
+
 // 取消预约：确认记录有效 -> 事务：预约状态改 0 + 票数减 1
 bool MysqlClient::Db_Cancel_Order(const string &tel, const string &yd_id)
 {
-    // 1. 查这条预约是否存在、是否属于该手机号、是否有效
-    string sql_check = string("select tk_id, status from yd_table where yd_id=") + yd_id + string(" and tel='") + tel + string("'");
-
-    if (mysql_query(&mysql_con, sql_check.c_str()) != 0)
+    if (!Is_Number(yd_id)) // yd_id 要拼进 SQL，先保证是纯数字
     {
         return false;
     }
+    // 1. 查这条预约是否存在、是否属于该手机号、是否有效
+    string sql_check = string("select tk_id, status from yd_table where yd_id=") + yd_id + string(" and tel='") + Escape(tel) + string("' and status=1");
+    if (mysql_query(&mysql_con, sql_check.c_str()) != 0)
+        return false;
 
     MYSQL_RES *r = mysql_store_result(&mysql_con);
     if (r == NULL)
-    {
         return false;
-    }
 
     MYSQL_ROW row = mysql_fetch_row(r);
     if (!row)
     {
         mysql_free_result(r);
-        return false; // 预约记录不存在，或不是这个手机号的
+        return false;
     }
 
     int tk_id = atoi(row[0]);
-    int status = atoi(row[1]);
     mysql_free_result(r);
 
-    if (status == 0)
-    {
-        return false; // 已经取消过，不能重复取消
-    }
+    // 2. 开启事务，检查返回值
+    if (mysql_query(&mysql_con, "begin") != 0)
+        return false;
 
-    // 2. 开启事务
-    Mysql_Begin();
-
-    // 3. 预约记录状态改成 0
-    string sql_cancel = string("update yd_table set status=0 where yd_id=") + yd_id;
+    // 3. 条件更新预约状态
+    string sql_cancel = string("update yd_table set status=0 where yd_id=") + yd_id + string(" and status=1");
     if (mysql_query(&mysql_con, sql_cancel.c_str()) != 0)
     {
         Mysql_RollBack();
         return false;
     }
-
-    // 4. 票数减 1
-    string sql_count = string("update ticket_table set count=count-1 where tk_id=") + to_string(tk_id);
-
-    if (mysql_query(&mysql_con, sql_count.c_str()) != 0)
+    if (mysql_affected_rows(&mysql_con) != 1)
     {
         Mysql_RollBack();
         return false;
     }
 
-    // 5. 提交事务
-    Mysql_Commit();
+    // 4. 票数减 1，且不能减成负数
+    string sql_count = string("update ticket_table set count=count-1 where tk_id=") + to_string(tk_id) + string(" and count>0");
+    if (mysql_query(&mysql_con, sql_count.c_str()) != 0)
+    {
+        Mysql_RollBack();
+        return false;
+    }
+    if (mysql_affected_rows(&mysql_con) != 1)
+    {
+        Mysql_RollBack();
+        return false;
+    }
+
+    // 5. 提交事务，检查返回值
+    if (mysql_query(&mysql_con, "commit") != 0)
+    {
+        Mysql_RollBack();
+        return false;
+    }
     return true;
 }
 // 开启事务
@@ -864,3 +913,4 @@ int main()
 
     return 0;
 }
+// 注入：

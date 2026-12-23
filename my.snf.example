@@ -1,6 +1,7 @@
+# 服务端启动配置示例
+# 用法: cp my.snf.example my.cnf，然后按需修改
 ip 127.0.0.1
 port 6000
 lismax 128
 taskmax 512
 threadnum 4
-//目的：给别人看配置格式。别人复制成 my.cnf 就能运行；而你的真实 my.cnf 被 .gitignore 忽略，不会上传。
